@@ -1,0 +1,37 @@
+name: 恢复 BlogBus 文章
+
+# 只手动触发，避免 push 时重复运行
+on:
+  workflow_dispatch:
+
+jobs:
+  restore:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 设置 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install requests beautifulsoup4 lxml
+
+      - name: 抓取并生成文章全文
+        run: python recover_blogbus.py
+
+      - name: 上传文章全文 / 结构化数据 / 静态网站
+        uses: actions/upload-artifact@v4
+        with:
+          name: 文章全文
+          path: |
+            twoisland.blogbus.com_文章全文.md
+            posts.json
+            site/
+          if-no-files-found: warn
+          retention-days: 30
