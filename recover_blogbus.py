@@ -52,6 +52,9 @@ HEADERS = {
     )
 }
 
+# 诊断日志：记录每次 CDX 查询的返回情况，写入结果文件，便于判断"真的没存档"还是"查询被过滤/网络失败"
+DIAGNOSTICS = []
+
 # 正文选择器按优先级排列: 命中即采用，不再按文字长度比较。
 # 这样不会误选外层容器，也就不会把标题/日期/导航混进正文。
 CONTENT_SELECTORS = [
@@ -80,7 +83,7 @@ DATE_PATTERNS = [
     (re.compile(r"(20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})"), (1, 2, 3)),
     (re.compile(r"(20\d{2})年\s*(\d{1,2})月\s*(\d{1,2})日"), (1, 2, 3)),
 ]
-POST_PATH_RE = re.compile(r"/logs/\d+\.html", re.I)
+POST_PATH_RE = re.compile(r"/(logs?|post|article)s?/[^/?#]+", re.I)
 
 
 def log(msg):
@@ -188,34 +191,64 @@ def parse_post(html_text, row):
     }
 
 
-def fetch_cdx():
-    """查询 Wayback CDX 索引，带指数退避重试。"""
-    params = {
-        "url": BLOG_DOMAIN + "/*",
-        "output": "json",
-        "filter": ["statuscode:200", "mimetype:text/html"],
-        "collapse": "urlkey",
-        "fl": "timestamp,original,statuscode,mimetype,digest",
-        "limit": str(MAX_PAGES),
-    }
+def _cdx_once(params, label):
+    """执行单次 CDX 查询，返回行列表或 None（失败/空）。"""
     for attempt in range(1, RETRIES + 1):
         try:
-            log("查询 Wayback CDX 索引（第 {}/{} 次）...".format(attempt, RETRIES))
+            log("CDX[{}] 第 {}/{} 次查询...".format(label, attempt, RETRIES))
             resp = requests.get(
                 CDX_API, params=params, headers=HEADERS, timeout=REQUEST_TIMEOUT
             )
             resp.raise_for_status()
+            text = resp.text.strip()
+            if not text:
+                DIAGNOSTICS.append("[{}] 返回空内容（HTTP {}）".format(label, resp.status_code))
+                return None
             data = resp.json()
             if not data or len(data) < 2:
-                return []
+                DIAGNOSTICS.append(
+                    "[{}] 查询成功但无匹配快照（HTTP {}，响应 {}）".format(
+                        label, resp.status_code, text[:120]
+                    )
+                )
+                return None
             head, rows = data[0], data[1:]
             result = [dict(zip(head, r)) for r in rows]
-            log("CDX 返回 {} 条记录".format(len(result)))
+            DIAGNOSTICS.append("[{}] 命中 {} 条记录".format(label, len(result)))
+            log("CDX[{}] 返回 {} 条记录".format(label, len(result)))
             return result
         except Exception as exc:
-            log("CDX 查询失败: {}".format(exc))
+            DIAGNOSTICS.append("[{}] 第{}次失败: {}".format(label, attempt, exc))
+            log("CDX[{}] 查询失败: {}".format(label, exc))
             if attempt < RETRIES:
                 time.sleep(2 ** (attempt - 1))
+    return None
+
+
+def fetch_cdx():
+    """逐级放宽条件查询 Wayback CDX；任一命中即返回。
+
+    老快照常被 mimetype/statuscode 过滤掉，因此按严格→宽松多套参数尝试，
+    避免"其实有存档但被过滤条件误杀"。
+    """
+    base = {
+        "output": "json",
+        "fl": "timestamp,original,statuscode,mimetype,digest",
+        "collapse": "urlkey",
+        "limit": str(MAX_PAGES),
+    }
+    strategies = [
+        ("严格-仅200+html", {"url": BLOG_DOMAIN + "/*", "filter": ["statuscode:200", "mimetype:text/html"]}),
+        ("宽松-仅200", {"url": BLOG_DOMAIN + "/*", "filter": "statuscode:200"}),
+        ("宽松-无过滤", {"url": BLOG_DOMAIN + "/*"}),
+        ("裸域名+通配", {"url": "*." + BLOG_DOMAIN + "/*"}),
+    ]
+    for label, extra in strategies:
+        params = dict(base)
+        params.update(extra)
+        result = _cdx_once(params, label)
+        if result:
+            return result
     return []
 
 
@@ -230,12 +263,24 @@ def write_fulltext(posts, no_archive=False):
     lines = ["# {} 文章全文".format(BLOG_DOMAIN), ""]
     if no_archive:
         lines += [
-            "> **未发现文章页存档。**",
+            "> **本次没有取回文章正文。**",
             "",
-            "这说明 Wayback Machine 当年没有抓取到该博客的文章页，这次无法自动恢复。可以再试：",
+            "下面是本次实际查询诊断，请据此判断是「真的没存档」还是「网络/过滤导致没查到」：",
             "",
-            "1. 打开 `https://web.archive.org/cdx/search/cdx?url={}&output=json&filter=statuscode:200&collapse=urlkey` 确认是否存在任何快照。".format(BLOG_DOMAIN),
-            "2. 在 Wayback Machine 首页手动搜索 `{}`，看有无日历热力图。".format(BLOG_DOMAIN),
+        ]
+        if DIAGNOSTICS:
+            for i, d in enumerate(DIAGNOSTICS, 1):
+                lines.append("{}. {}".format(i, d))
+        else:
+            lines.append("- 没有任何诊断记录（脚本可能未正常执行到查询步骤）。")
+        lines += [
+            "",
+            "---",
+            "",
+            "自助核实的方法：",
+            "",
+            "1. 打开 `https://web.archive.org/cdx/search/cdx?url={}&output=json` 看是否返回快照数据。".format(BLOG_DOMAIN),
+            "2. 在 Wayback Machine 首页 https://web.archive.org 手动搜 `{}`，看有无日历热力图。".format(BLOG_DOMAIN),
             "3. 换存档源（Common Crawl、国内网页时光机聚合站），或找有境外网络的朋友用本脚本代跑。",
             "",
         ]
